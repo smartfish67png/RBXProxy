@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+tools/
+*_out.txt
+*_result.json
