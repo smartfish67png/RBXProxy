@@ -1,8 +1,0 @@
-roblox.cn
-*.roblox.cn
-rbx.com
-*.rbx.com
-arkoselabs.com
-*.arkoselabs.com
-funcaptcha.com
-*.funcaptcha.com

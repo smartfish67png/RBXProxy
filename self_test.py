@@ -202,6 +202,15 @@ def t_address_bits():
     addr.IPv6 = 0
 
 
+@test("domain list auto-discovery")
+def t_find_domain_files():
+    files = domains.find_domain_files([])
+    assert "SERVICES" in files, files
+    assert "CDNS" in files, files
+    assert "ANALYTICS" in files, files
+    assert "CHINA" in files, files
+
+
 @test("CIDR merging")
 def t_cidr():
     out = domains._to_cidrs({"10.0.0.0", "10.0.0.1"}, 4)
@@ -397,6 +406,50 @@ def t_dns_suffix():
     assert not l._matches("evil.com")
     assert not l._matches("ev3.roblox.com.evil.com")
     assert not l._matches("roblox.evil.com")
+
+
+@test("DNS response synthesis")
+def t_dns_build_response():
+    req_pkt = _wrap_ipv4_udp(_dns_message("tr.rbxcdn.com"))
+    buf = ctypes.create_string_buffer(req_pkt)
+    p = parse_packet(buf, len(req_pkt))
+    resp = win_divert.build_dns_response_packet(buf, len(req_pkt), p, {"1.2.3.4"})
+    assert resp is not None
+    resp_p = parse_packet(ctypes.create_string_buffer(resp), len(resp))
+    assert resp_p.ipv4 is not None and resp_p.udp is not None
+    # IP/UDP header swap check
+    assert socket.inet_ntoa(struct.pack("!I", resp_p.ipv4.SrcAddr)) == "192.168.0.1"
+    assert socket.inet_ntoa(struct.pack("!I", resp_p.ipv4.DstAddr)) == "192.168.0.5"
+    assert socket.ntohs(resp_p.udp.SrcPort) == 53
+    assert socket.ntohs(resp_p.udp.DstPort) == 40000
+
+
+@test("hosts file block formatting")
+def t_hosts_formatting():
+    import os
+    import tempfile
+    old_hosts = domains.HOSTS_PATH
+    with tempfile.NamedTemporaryFile("w+", delete=False) as tmp:
+        tmp.write("127.0.0.1 localhost\n")
+        tmp_path = tmp.name
+    try:
+        domains.HOSTS_PATH = tmp_path
+        domains.apply_hosts([], dns=None)
+        with open(tmp_path, "r", encoding="utf-8") as fh:
+            txt = fh.read()
+        assert domains.BEGIN_HOSTS_TAG in txt
+        assert domains.END_HOSTS_TAG in txt
+        assert "127.0.0.1 localhost" in txt
+
+        domains.remove_hosts()
+        with open(tmp_path, "r", encoding="utf-8") as fh:
+            txt_after = fh.read()
+        assert domains.BEGIN_HOSTS_TAG not in txt_after
+        assert "127.0.0.1 localhost" in txt_after.strip()
+    finally:
+        domains.HOSTS_PATH = old_hosts
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 # ---------------------------------------------------------------------------

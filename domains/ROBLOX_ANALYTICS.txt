@@ -1,0 +1,18 @@
+# Roblox Telemetry, Analytics, Crash Reporting & Captcha Providers
+roblox.cn
+*.roblox.cn
+rbx.com
+*.rbx.com
+arkoselabs.com
+*.arkoselabs.com
+funcaptcha.com
+*.funcaptcha.com
+roblox-api.arkoselabs.com
+client-telemetry.roblox.com
+ecsv2.roblox.com
+ep.roblox.com
+metrics.roblox.com
+monitoring.roblox.com
+bugsplat.com
+*.bugsplat.com
+roblox.bugsplat.com

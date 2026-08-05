@@ -141,6 +141,31 @@ def cmd_resolve(args):
     print("\nfilter compiles OK")
 
 
+def cmd_apply_hosts(args):
+    print("Resolving Roblox hostnames via DoH and writing to hosts file...")
+    try:
+        count, path = domains.apply_hosts(args.domains, dns=args.dns)
+        print(f"Success: written {count} host entries to {path}")
+        print("Your browser/OS can now resolve all Roblox CDN/service domains!")
+    except PermissionError:
+        print(f"error: Permission denied when writing to {domains.HOSTS_PATH}.", file=sys.stderr)
+        print("Please run this command from an ELEVATED (Administrator) console.", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_remove_hosts(args):
+    try:
+        removed = domains.remove_hosts()
+        if removed:
+            print(f"Success: removed RBXProxy entries from {domains.HOSTS_PATH}")
+        else:
+            print("No RBXProxy entries found in hosts file.")
+    except PermissionError:
+        print(f"error: Permission denied when modifying {domains.HOSTS_PATH}.", file=sys.stderr)
+        print("Please run this command from an ELEVATED (Administrator) console.", file=sys.stderr)
+        sys.exit(1)
+
+
 # ---------------------------------------------------------------------------
 # game process / endpoint discovery
 # ---------------------------------------------------------------------------
@@ -561,25 +586,22 @@ def _dns_query_name(buf, n, off=0):
 
 
 class DnsLearner(threading.Thread):
-    """Adaptive filter: watches plain-DNS queries on UDP/53, and whenever
-    the machine asks about a hostname under one of the tracked Roblox
-    domains, resolves it through the normal provider chain and hands the
-    IPs back to the capture loop so the filter can be reopened.
-
-    Every packet the watcher sees is re-injected (WinDivert silently drops
-    anything that is not re-injected, and DNS must keep working)."""
+    """Adaptive filter & DNS override: watches plain-DNS queries on UDP/53,
+    resolves Roblox hostnames via DoH/DoT, feeds new IPs back to the capture
+    loop, and synthesizes clean DNS responses to eliminate ERR_NAME_NOT_RESOLVED."""
 
     RELEARN_INTERVAL = 30.0  # seconds between re-resolving the same name
 
-    def __init__(self, suffixes, dns_mode="auto"):
+    def __init__(self, suffixes, dns_mode="auto", dns_override=True):
         super().__init__(name="dns-learner", daemon=True)
         self.suffixes = sorted(suffixes)
         self.dns_mode = dns_mode
+        self.dns_override = dns_override
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._learned = set()       # every IP the learner has resolved
         self._reported = set()      # IPs the capture loop has already seen
-        self._last_resolved = {}    # hostname -> timestamp
+        self._last_resolved = {}    # hostname -> (timestamp, ips4, ips6)
         self.failed = False
 
     def stop(self):
@@ -607,24 +629,49 @@ class DnsLearner(threading.Thread):
                     name = None
                     if p.udp is not None and p.data_offset:
                         name = _dns_query_name(wd.buffer, n, p.data_offset)
-                    try:
-                        wd.send(wd.buffer, n, wd.addr)
-                    except WinDivertError:
-                        pass
                     if not name or not self._matches(name):
+                        try:
+                            wd.send(wd.buffer, n, wd.addr)
+                        except WinDivertError:
+                            pass
                         continue
+
                     now = time.time()
-                    if now - self._last_resolved.get(name, 0) < self.RELEARN_INTERVAL:
-                        continue
-                    self._last_resolved[name] = now
-                    try:
-                        ips4, _ = domains._resolve_many([name], self.dns_mode)[name]
-                    except Exception:  # noqa: BLE001 - never kill the watcher
-                        continue
-                    if not ips4:
-                        continue
-                    with self._lock:
-                        self._learned |= ips4
+                    cached = self._last_resolved.get(name)
+                    if not cached or (now - cached[0] >= self.RELEARN_INTERVAL):
+                        try:
+                            ips4, ips6 = domains._resolve_many([name], self.dns_mode)[name]
+                        except Exception:  # noqa: BLE001
+                            ips4, ips6 = set(), set()
+                        self._last_resolved[name] = (now, ips4, ips6)
+                        if ips4:
+                            with self._lock:
+                                self._learned |= ips4
+                    else:
+                        _, ips4, ips6 = cached
+
+                    handled_dns = False
+                    if self.dns_override and (ips4 or ips6):
+                        resp = win_divert.build_dns_response_packet(
+                            wd.buffer, n, p, ips4, ips6
+                        )
+                        if resp:
+                            try:
+                                resp_buf = ctypes.create_string_buffer(resp, len(resp))
+                                in_addr = WINDIVERT_ADDRESS()
+                                in_addr.Outbound = 0
+                                in_addr.IPChecksum = 1
+                                in_addr.UDPChecksum = 1
+                                wd.send(resp_buf, len(resp), in_addr)
+                                handled_dns = True
+                            except WinDivertError:
+                                pass
+
+                    if not handled_dns:
+                        try:
+                            wd.send(wd.buffer, n, wd.addr)
+                        except WinDivertError:
+                            pass
         except WinDivertError:
             self.failed = True
             print(
@@ -752,6 +799,11 @@ def run_capture(args, ruleset, verbose=False):
                 t.join(timeout=2)
             for h in handles:
                 h.close()
+            while not packet_q.empty():
+                try:
+                    packet_q.get_nowait()
+                except queue.Empty:
+                    break
             capture_stop.clear()
             handles, recv_threads = spawn_handles(filters2)
 
@@ -769,7 +821,10 @@ def run_capture(args, ruleset, verbose=False):
                 now = time.time()
                 while pace_queue and pace_queue[0][0] <= now:
                     _, _, buf, ln, addr = heapq.heappop(pace_queue)
-                    handles[0].send(buf, ln, addr)
+                    try:
+                        handles[0].send(buf, ln, addr)
+                    except WinDivertError:
+                        pass
                 wait = 250
                 if pace_queue:
                     wait = max(
@@ -809,44 +864,46 @@ def run_capture(args, ruleset, verbose=False):
                             emit_log(log_handle, view, action, rule)
                         continue
 
-                    if action == "modify" and rule is not None and rule.modify:
-                        new_buf, new_len = apply_modify(
-                            p, buf, n, rule.modify, warn
-                        )
-                        h.send(new_buf, new_len, addr)
-                        stats.add(view, "modify")
-                        if log_handle or verbose:
-                            emit_log(log_handle, view, "modify", rule, payload)
-                        continue
+                    try:
+                        if action == "modify" and rule is not None and rule.modify:
+                            new_buf, new_len = apply_modify(
+                                p, buf, n, rule.modify, warn
+                            )
+                            h.send(new_buf, new_len, addr)
+                            stats.add(view, "modify")
+                            if log_handle or verbose:
+                                emit_log(log_handle, view, "modify", rule, payload)
+                            continue
 
-                    if pace_delay and is_game_udp(view):
-                        # schedule the paced re-inject; `buf`/`addr` are our
-                        # private copies and stay alive via the heap entry
-                        heapq.heappush(
-                            pace_queue,
-                            (
-                                time.time() + pace_delay,
-                                pace_seq[0],
-                                buf,
-                                n,
-                                addr,
-                            ),
-                        )
-                        pace_seq[0] += 1
-                        stats.paced += 1
-                    else:
-                        h.send(buf, n, addr)
-                    stats.add(view, action)
-                    if log_handle or (rule is not None and rule.log):
-                        emit_log(log_handle, view, action, rule, payload)
+                        if pace_delay and is_game_udp(view):
+                            # schedule the paced re-inject; `buf`/`addr` are our
+                            # private copies and stay alive via the heap entry
+                            heapq.heappush(
+                                pace_queue,
+                                (
+                                    time.time() + pace_delay,
+                                    pace_seq[0],
+                                    buf,
+                                    n,
+                                    addr,
+                                ),
+                            )
+                            pace_seq[0] += 1
+                            stats.paced += 1
+                        else:
+                            h.send(buf, n, addr)
+                        stats.add(view, action)
+                        if log_handle or (rule is not None and rule.log):
+                            emit_log(log_handle, view, action, rule, payload)
+                    except WinDivertError:
+                        pass
 
                 now = time.time()
 
                 if args.summary_sec and now - last_summary >= args.summary_sec:
                     last_summary = now
-                    if not args.quiet:
-                        sys.stderr.write("\r" + stats.line() + "   ")
-                        sys.stderr.flush()
+                    sys.stderr.write("\r" + stats.line() + "   ")
+                    sys.stderr.flush()
 
                 if args.refresh and now - last_refresh >= args.refresh:
                     last_refresh = now
@@ -1042,9 +1099,17 @@ def build_parser():
 
     sub.add_parser("setup", help="download + install the WinDivert binaries")
     sub.add_parser("status", help="check WinDivert.dll + kernel driver")
-    r = sub.add_parser(
+    sub.add_parser(
         "resolve", parents=[common],
         help="resolve domain lists to IPs and print the kernel filter",
+    )
+    sub.add_parser(
+        "apply-hosts", parents=[common],
+        help="resolve Roblox hostnames via DoH and write to Windows hosts file",
+    )
+    sub.add_parser(
+        "remove-hosts",
+        help="remove RBXProxy entries from Windows hosts file",
     )
     sub.add_parser("self-test", help="run no-admin functional self tests")
     return parser
@@ -1060,6 +1125,10 @@ def main(argv=None):
         cmd_status(args)
     elif args.cmd == "resolve":
         cmd_resolve(args)
+    elif args.cmd == "apply-hosts":
+        cmd_apply_hosts(args)
+    elif args.cmd == "remove-hosts":
+        cmd_remove_hosts(args)
     elif args.cmd == "self-test":
         import self_test
 

@@ -13,9 +13,15 @@ live_test_result.json.
 import ctypes
 import json
 import os
+import sys
 import socket
 import threading
 import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 import win_divert
 from win_divert import (

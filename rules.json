@@ -1,5 +1,5 @@
 {
-  "_comment": "Packet filter rules for rbxproxy.  First matching rule wins; default_action applies when no rule matches.  Matching fields: categories (ANALYTICS/CDNS/SERVICES from your ROBLOX_*.txt lists), direction (outbound/inbound), protocol (tcp/udp), src_ip/dst_ip (exact or CIDR), src_port/dst_port (int, list, or {\"min\":..,\"max\":..}), payload_contains (plain text), payload_hex (hex bytes).  Actions: allow / drop / log / modify.",
+  "_comment": "Packet filter rules for rbxproxy. First matching rule wins; default_action applies when no rule matches. Matching fields: categories (ANALYTICS/CDNS/SERVICES/CHINA from domains/ROBLOX_*.txt lists), direction (outbound/inbound), protocol (tcp/udp), src_ip/dst_ip (exact or CIDR), src_port/dst_port (int, list, or {\"min\":..,\"max\":..}), payload_contains (plain text), payload_hex (hex bytes). Actions: allow / drop / log / modify.",
   "default_action": "allow",
   "rules": [
     {
@@ -9,7 +9,7 @@
     },
 
     {
-      "name": "example: drop all ANALYTICS traffic",
+      "name": "example: drop telemetry and crash reports",
       "categories": ["ANALYTICS"],
       "action": "drop",
       "log": true,
@@ -17,7 +17,7 @@
     },
 
     {
-      "name": "example: log all CDN downloads over 1 KB (outbound only)",
+      "name": "example: log all CDN traffic",
       "categories": ["CDNS"],
       "direction": "outbound",
       "protocol": "tcp",
@@ -27,11 +27,19 @@
     },
 
     {
-      "name": "ensure thumbnails/images load: CDN + service traffic is never blocked and every packet is logged",
+      "name": "ensure thumbnails/images load: CDN + service traffic is never blocked",
       "categories": ["CDNS", "SERVICES"],
       "action": "allow",
       "log": true,
-      "_comment": "Keep image/thumbnail CDN traffic flowing. DNS: --dns auto (default) tries CleanBrowsing DoH first (it returns different, loadable CDN edges), then Cloudflare DoH, Google DoH, system DNS. For full coverage of image CDNs (IP rotation, unknown subdomains) add --all-https, which relays ALL port-443 traffic. Note: HTTPS payloads are TLS-encrypted and cannot be rewritten without a MITM certificate - installing one would break TLS.",
+      "_comment": "Keep image/thumbnail CDN traffic flowing. DNS: --dns auto (default) tries CleanBrowsing DoH first (it returns loadable CDN edges), then Cloudflare DoH, Google DoH, system DNS.",
+      "_enabled": false
+    },
+
+    {
+      "name": "example: block regional China/Luobu traffic",
+      "categories": ["CHINA"],
+      "action": "drop",
+      "log": true,
       "_enabled": false
     },
 
@@ -41,7 +49,7 @@
       "dst_port": { "min": 49152, "max": 65535 },
       "action": "allow",
       "log": false,
-      "_comment": "Pacing is a capture-loop feature: run with --dejitter MS instead of a rule. This rule only guarantees game UDP is never dropped; a matching drop rule here would break the game.",
+      "_comment": "Pacing is a capture-loop feature: run with --dejitter MS instead of a rule. This rule guarantees game UDP is never dropped.",
       "_enabled": false
     },
 

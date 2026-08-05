@@ -15,14 +15,19 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
 OUT_PATH = os.path.join(HERE, "cross_process_result.json")
 CHILD_LOG = os.path.join(HERE, "cross_process_child.json")
 
 CHILD = r"""
-import json, os, socket, threading, time
+import json, os, socket, sys, threading, time
+sys.path.insert(0, r"ROOT_PLACEHOLDER")
 from win_divert import WinDivert, parse_packet, WINDIVERT_LAYER_NETWORK
 CHILD_LOG = os.path.join(os.getcwd(), "cross_process_child.json")
-seen = []
+seen = []""".replace("ROOT_PLACEHOLDER", ROOT)
 CAPTURED = [0]
 def dump():
     with open(CHILD_LOG, "w") as fh:

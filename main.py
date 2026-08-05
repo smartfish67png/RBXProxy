@@ -83,12 +83,25 @@ def build_parser():
                  "opendns", "dot", "auto"),
         default="auto",
         help="how to resolve the domain lists: system DNS, DoH "
-             "(cloudflare-dns.com, dns.google, doh.cleanbrowsing.org or "
-             "doh.opendns.com), or DoT (1.1.1.1, 8.8.8.8, 185.228.168.9 or "
-             "208.67.222.222). 'cloudflare' is an alias for 'doh'. 'auto' "
-             "(default) tries CleanBrowsing DoH first - it returns the most "
-             "loadable image CDN answers - then OpenDNS DoH, Cloudflare DoH, "
-             "Google DoH, and system DNS.",
+             "(doh.opendns.com, cloudflare-dns.com, dns.google, doh.cleanbrowsing.org), "
+             "or DoT (208.67.222.222, 1.1.1.1, 8.8.8.8, 185.228.168.9). 'auto' "
+             "(default) tries OpenDNS DoH first - returning valid, loadable image CDN edges - "
+             "then CleanBrowsing DoH, Cloudflare DoH, Google DoH, and system DNS.",
+    )
+    g.add_argument(
+        "--dns-override", action="store_true", default=True,
+        help="active DNS responder: intercept UDP/53 queries for Roblox domains "
+             "and synthesize clean DoH responses, eliminating net::ERR_NAME_NOT_RESOLVED "
+             "caused by ISP DNS blocking (default: on).",
+    )
+    g.add_argument(
+        "--no-dns-override", action="store_false", dest="dns_override",
+        help="disable active DNS response synthesis.",
+    )
+    g.add_argument(
+        "--hosts", action="store_true",
+        help="automatically write DoH-resolved Roblox domain entries into "
+             "C:\\Windows\\System32\\drivers\\etc\\hosts on start and remove on exit.",
     )
     g.add_argument(
         "--capture-all", action="store_true",
@@ -120,10 +133,26 @@ def build_parser():
     return p
 
 
+SUBCOMMANDS = {"setup", "status", "resolve", "apply-hosts", "remove-hosts", "self-test", "monitor", "proxy"}
+
+
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] in SUBCOMMANDS:
+        return rbxproxy.main(argv)
+
     args = build_parser().parse_args(argv)
 
     rs = rules.RuleSet.load(args.rules)
+
+    if args.hosts:
+        import domains
+        try:
+            count, path = domains.apply_hosts(args.domains, dns=args.dns)
+            print(f"  hosts file  : applied {count} DoH host entries to {path}")
+        except PermissionError:
+            print("warning: elevated console required to write to hosts file", file=sys.stderr)
 
     print("=" * 64)
     print("  RBXProxy - main loop")
@@ -137,12 +166,23 @@ def main(argv=None):
         print(f"  dejitter    : {args.dejitter:.0f}ms jitter buffer on game UDP")
     if args.adaptive:
         print(f"  adaptive    : DNS learning on (watch UDP/53 for Roblox domains)")
+    if args.dns_override:
+        print(f"  dns-override: active DNS responder ON (fixes net::ERR_NAME_NOT_RESOLVED)")
     if args.duration:
         print(f"  auto-stop   : after {args.duration:.0f}s")
     print("  stop        : press Ctrl+C (or let --duration expire)")
     print("=" * 64)
 
-    rbxproxy.run_capture(args, ruleset=rs, verbose=True)
+    try:
+        rbxproxy.run_capture(args, ruleset=rs, verbose=not args.quiet)
+    finally:
+        if args.hosts:
+            import domains
+            try:
+                domains.remove_hosts()
+                print("  hosts file  : cleaned up RBXProxy entries")
+            except PermissionError:
+                pass
 
 
 if __name__ == "__main__":

@@ -203,6 +203,16 @@ class OVERLAPPED(Structure):
 
 
 def _candidate_dll_paths():
+    import sys
+    if getattr(sys, "frozen", False):
+        here = os.path.dirname(sys.executable)
+        meipass = getattr(sys, "_MEIPASS", here)
+        return [
+            os.path.join(meipass, "bin", "WinDivert.dll"),
+            os.path.join(meipass, "WinDivert.dll"),
+            os.path.join(here, "bin", "WinDivert.dll"),
+            os.path.join(here, "WinDivert.dll"),
+        ]
     here = os.path.dirname(os.path.abspath(__file__))
     names = ("WinDivert.dll",)
     return [
@@ -686,3 +696,101 @@ class WinDivert:
         if self._ov_event:
             _kernel32.CloseHandle(self._ov_event)
             self._ov_event = None
+
+
+def build_dns_response_packet(
+    req_buf, req_len: int, p: ParsedPacket, ips4: set, ips6: set = None
+) -> Optional[bytes]:
+    """Construct a full raw DNS response packet (IP + UDP + DNS payload)
+    synthesizing answers for a captured DNS query packet ``p``."""
+    if not p or not p.udp or not p.data_offset or p.data_len < 12:
+        return None
+
+    dns_raw = bytes(req_buf[p.data_offset : p.data_offset + p.data_len])
+    if len(dns_raw) < 12:
+        return None
+
+    txid, flags, qdcount, _an, _ns, _ar = struct.unpack(">HHHHHH", dns_raw[:12])
+    if flags & 0x8000:
+        return None
+
+    offset = 12
+    while offset < len(dns_raw):
+        b = dns_raw[offset]
+        if b == 0:
+            offset += 1
+            break
+        if b & 0xC0 == 0xC0:
+            offset += 2
+            break
+        offset += 1 + b
+    if offset + 4 > len(dns_raw):
+        return None
+
+    qtype, _qclass = struct.unpack(">HH", dns_raw[offset : offset + 4])
+    offset += 4
+    qsection = dns_raw[12:offset]
+
+    ips4_list = sorted(ips4 or [])
+    ips6_list = sorted(ips6 or [])
+
+    ans_bytes = bytearray()
+    an_count = 0
+
+    if qtype in (1, 255) and ips4_list:
+        for ip in ips4_list:
+            try:
+                raw_ip = socket.inet_aton(ip)
+                ans_bytes += struct.pack(">HHHIH4s", 0xC00C, 1, 1, 300, 4, raw_ip)
+                an_count += 1
+            except OSError:
+                continue
+
+    if qtype in (28, 255) and ips6_list:
+        for ip in ips6_list:
+            try:
+                raw_ip = socket.inet_pton(socket.AF_INET6, ip)
+                ans_bytes += struct.pack(">HHHIH16s", 0xC00C, 28, 1, 300, 16, raw_ip)
+                an_count += 1
+            except OSError:
+                continue
+
+    if not an_count:
+        return None
+
+    dns_resp_hdr = struct.pack(">HHHHHH", txid, 0x8180, qdcount, an_count, 0, 0)
+    dns_resp_payload = dns_resp_hdr + qsection + bytes(ans_bytes)
+
+    udp_len = 8 + len(dns_resp_payload)
+    src_port = socket.ntohs(p.udp.DstPort)
+    dst_port = socket.ntohs(p.udp.SrcPort)
+    udp_hdr = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
+
+    if p.ipv4:
+        ip_len = 20 + udp_len
+        src_ip = p.ipv4.DstAddr
+        dst_ip = p.ipv4.SrcAddr
+        ip_hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45, 0, ip_len,
+            int.from_bytes(os.urandom(2), "big"), 0x4000, 128, IPPROTO_UDP, 0,
+            struct.pack("!I", src_ip), struct.pack("!I", dst_ip)
+        )
+        raw_pkt = bytearray(ip_hdr + udp_hdr + dns_resp_payload)
+        out_buf = create_string_buffer(bytes(raw_pkt), len(raw_pkt))
+        calc_checksums(out_buf, len(raw_pkt))
+        return bytes(out_buf)
+    elif p.ipv6:
+        src_ip6 = bytes(p.ipv6.DstAddr)
+        dst_ip6 = bytes(p.ipv6.SrcAddr)
+        ip6_hdr = struct.pack(
+            "!IHBB16s16s",
+            6 << 28, udp_len, IPPROTO_UDP, 128,
+            src_ip6, dst_ip6
+        )
+        raw_pkt = bytearray(ip6_hdr + udp_hdr + dns_resp_payload)
+        out_buf = create_string_buffer(bytes(raw_pkt), len(raw_pkt))
+        calc_checksums(out_buf, len(raw_pkt))
+        return bytes(out_buf)
+
+    return None

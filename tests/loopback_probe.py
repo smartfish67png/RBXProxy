@@ -6,13 +6,19 @@ Writes loopback_probe_result.json.
 
 import json
 import os
+import sys
 import socket
 import threading
 import time
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
 from win_divert import WinDivert, parse_packet, WINDIVERT_LAYER_NETWORK
 
-OUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "loopback_probe_result.json")
+OUT_PATH = os.path.join(HERE, "loopback_probe_result.json")
 
 
 def probe(filter_text):

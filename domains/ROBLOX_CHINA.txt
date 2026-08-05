@@ -1,0 +1,7 @@
+# Roblox China / Luobu / Tencent Infrastructure
+roblox.qq.com
+*.roblox.qq.com
+luobu.qq.com
+*.luobu.qq.com
+luobles.com
+*.luobles.com
